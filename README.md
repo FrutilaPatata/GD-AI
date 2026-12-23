@@ -50,3 +50,5 @@ ctest --test-dir build-tests --output-on-failure
 For the mod, install the official Geode CLI and SDK **6.1.0**, set `GEODE_SDK`, and build for **Win64** using a compatible Windows C++ toolchain. GitHub Actions builds the core tests and the Windows `.geode` package. Its checkout steps support this repository's SHA-256 Git object format.
 
 The tests check improvement on a reproducible sensor-response learning task, champion preservation, generation transitions, checkpoint precision and invalid data rejection, bounded obstacle selection, and pause/speed pacing. They are not an in-game completion test.
+
+Automatic retries yield to the next frame. Resets and attempt transitions are queued through Geode before the scheduler traverses its targets, rather than rebuilding nodes inside the game-update loop. Stop, a manual reset, a new run or leaving the level cancels old queued work. Pending retries stay paused until Resume.

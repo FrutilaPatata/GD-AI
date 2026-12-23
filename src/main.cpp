@@ -6,6 +6,7 @@
 #include <Geode/modify/PlayLayer.hpp>
 #include <Geode/modify/PauseLayer.hpp>
 #include "PauseControls.hpp"
+#include "DeferredGate.hpp"
 #include "Agent.hpp"
 #include "Sensors.hpp"
 #include "Pacing.hpp"
@@ -28,8 +29,10 @@ struct Session {
     double progress = 0, savedFitness = -1;
     bool active = false, training = false, injecting = false, held = false;
     bool resetting = false, pending = false, completed = false, resync = false;
+    bool awaitingReset = false;
     bool originalTestMode = false, restoreTestMode = false;
 } session;
+gdai::DeferredGate transitionGate;
 
 bool ours(GJBaseGameLayer* layer) { return session.owner && layer == static_cast<GJBaseGameLayer*>(session.owner); }
 bool paused() { return session.owner && (session.owner->m_isPaused || session.pacing.paused()); }
@@ -47,17 +50,20 @@ void release() {
     session.held = false;
 }
 void stop(std::string const& message) {
+    transitionGate.cancel();
     session.active = false;
     session.pending = false;
+    session.awaitingReset = false;
     cancelRestart();
     release();
     if (session.status) { session.status->removeFromParent(); session.status = nullptr; }
     log::info("GD-AI: {}", message);
     Notification::create(message, NotificationIcon::Info, 4.f)->show();
 }
-void restart() {
+void restartNow() {
     if (!session.owner) return;
     auto owner = session.owner;
+    session.awaitingReset = false;
     cancelRestart();
     session.resetting = true;
     owner->fullReset();
@@ -154,7 +160,24 @@ void finishEpisode() {
     if (session.maxAttempts && evolution.attempts() >= session.maxAttempts) {
         stop("GD-AI: training attempt limit reached"); return;
     }
-    restart();
+    restartNow();
+}
+
+void queueTransition() {
+    if (!session.owner || !session.active || (!session.pending && !session.awaitingReset)) return;
+    cancelRestart();
+    auto ticket = transitionGate.request();
+    if (!ticket) return;
+    Ref<PlayLayer> owner = session.owner;
+    geode::queueInMainThread([owner, ticket = *ticket] {
+        if (!transitionGate.take(ticket) || session.owner != owner.data() || !session.active) return;
+        if (paused()) return; // Pending state survives until Resume.
+        if (CCScheduler::get()->m_bUpdateHashLocked) { queueTransition(); return; }
+        if (session.evolution && session.evolution->attempts() < 3)
+            log::info("Deferred transition outside scheduler traversal: pending death/finish={}, tick={}", session.pending, session.tick);
+        if (session.pending) finishEpisode();
+        else if (session.awaitingReset) restartNow();
+    });
 }
 
 void drawStatus() {
@@ -185,7 +208,7 @@ class $modify(AICommands, GJBaseGameLayer) {
         GJBaseGameLayer::handleButton(down, button, player1);
     }
     void processCommands(float dt, bool halfTick, bool lastTick) {
-        if (ours(this) && session.active && !session.resetting && !session.pending && !paused()) {
+        if (ours(this) && session.active && !session.resetting && !session.pending && !session.awaitingReset && !paused()) {
             if (halfTick || !std::isfinite(dt) || std::abs(dt - 1.f / 240.f) > 0.00001f) {
                 stop("GD-AI: requires native 240 TPS without half ticks");
             } else if (session.maxTicks && session.tick >= session.maxTicks) {
@@ -212,14 +235,18 @@ class $modify(AICommands, GJBaseGameLayer) {
     }
     void update(float dt) {
         if (!ours(this) || !session.active || session.resetting) { GJBaseGameLayer::update(dt); return; }
-        if (paused() || !session.pacing.beginFrame(dt)) return;
+        if (paused()) return;
+        if (session.pending || session.awaitingReset) { queueTransition(); return; }
+        if (!session.pacing.beginFrame(dt)) return;
         auto stepDt = std::min(dt, 1.f / 30.f);
         auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(20);
-        if (session.pending) finishEpisode();
         while (ours(this) && session.active && !paused() && session.pacing.takeUpdate(stepDt)) {
             GJBaseGameLayer::update(stepDt);
-            // Finish/reset only AFTER the entire physics batch returns.
-            if (ours(this) && session.active && session.pending) finishEpisode();
+            // Never rebuild scheduled nodes during CCScheduler::update.
+            if (ours(this) && session.active && session.pending) {
+                queueTransition();
+                break;
+            }
             if (std::chrono::steady_clock::now() >= deadline) break;
         }
         if (ours(this) && session.active) drawStatus();
@@ -242,6 +269,8 @@ class $modify(AIPlayLayer, PlayLayer) {
         bool own = session.owner == this;
         bool previousResetting = session.resetting;
         if (own) {
+            transitionGate.cancel();
+            session.awaitingReset = false;
             release();
             session.resetting = true;
             session.pending = session.completed = session.resync = false;
@@ -278,12 +307,13 @@ class $modify(AIPlayLayer, PlayLayer) {
     void onQuit() {
         if (session.owner == this) {
             session.active = false; cancelRestart(); release();
+            transitionGate.cancel();
             session = Session{};
         }
         PlayLayer::onQuit();
     }
     void onExit() {
-        if (session.owner == this) session = Session{};
+        if (session.owner == this) { transitionGate.cancel(); session = Session{}; }
         PlayLayer::onExit();
     }
 };
@@ -322,6 +352,7 @@ class $modify(AIPauseLayer, PauseLayer) {
             return;
         }
         bool originalTestMode = session.owner == play && session.restoreTestMode ? session.originalTestMode : play->m_isTestMode;
+        transitionGate.cancel();
         session = Session{};
         session.owner = play; session.training = training;
         session.originalTestMode = originalTestMode;
@@ -359,9 +390,11 @@ class $modify(AIPauseLayer, PauseLayer) {
             FLAlertLayer::create("GD-AI", "Could not load the model or settings. Check the Geode log. Existing models were kept.", "OK")->show();
             return;
         }
-        session.active = true; play->m_isTestMode = true;
+        session.active = true;
+        session.awaitingReset = true;
+        play->m_isTestMode = true;
         log::info("GD-AI started: training={}, model={}, decision ticks={}", training, session.modelPath.string(), session.decisionTicks);
         onResume(nullptr);
-        restart();
+        queueTransition();
     }
 };

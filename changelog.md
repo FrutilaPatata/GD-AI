@@ -1,3 +1,11 @@
+# v0.1.2
+
+- Defer automatic attempt transitions to Geode's next-frame main-thread queue, before scheduler traversal.
+- Never call fullReset from the active game-update loop; yield after death, finish or attempt timeout.
+- Coalesce repeated reset requests and cancel stale callbacks on Stop, manual reset, new runs and level exit.
+- Retain the target layer until the queued callback returns and preserve pending transitions across pause/resume.
+- Add deferred-transition lifecycle regression tests.
+
 # v0.1.1
 
 - Replace overlapping pause-menu buttons with one compact launcher per mod in a shared lower-left dock.

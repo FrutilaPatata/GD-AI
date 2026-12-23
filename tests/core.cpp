@@ -1,3 +1,4 @@
+#include "DeferredGate.hpp"
 #include "Agent.hpp"
 #include "Sensors.hpp"
 #include "Pacing.hpp"
@@ -107,7 +108,26 @@ void pacing() {
     check(pacing.maximum() && pacing.beginFrame(.01) && pacing.takeUpdate(.01), "maximum pacing failed");
 }
 }
+void checkDeferredTransitions() {
+    gdai::DeferredGate gate;
+    auto death = gate.request();
+    check(death.has_value(), "death did not queue a transition");
+    check(!gate.request(), "one death queued two transitions");
+    check(gate.take(*death), "queued death transition was lost");
+    check(!gate.take(*death), "death transition ran twice");
+    auto stopped = gate.request();
+    gate.cancel();
+    auto newRun = gate.request();
+    check(newRun.has_value() && !gate.take(*stopped), "old run callback survived Stop/new Start");
+    check(!gate.request(), "stale callback consumed the new run ticket");
+    check(gate.take(*newRun), "new run transition was cancelled by an old callback");
+    auto exiting = gate.request();
+    gate.cancel();
+    check(!gate.take(*exiting), "level exit/manual reset left a valid callback");
+
+}
+
 int main() {
-    try { models(); learning(); sensors(); pacing(); std::cout << "All GD-AI core tests passed\n"; }
+    try { checkDeferredTransitions(); models(); learning(); sensors(); pacing(); std::cout << "All GD-AI core tests passed\n"; }
     catch (std::exception const& error) { std::cerr << error.what() << '\n'; return 1; }
 }
