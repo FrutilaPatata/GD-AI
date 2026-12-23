@@ -8,6 +8,7 @@
 #include "PauseControls.hpp"
 #include "DeferredGate.hpp"
 #include "SchedulerAudit.hpp"
+#include "AttemptEffects.hpp"
 #include "Agent.hpp"
 #include "Sensors.hpp"
 #include "Pacing.hpp"
@@ -287,6 +288,11 @@ class $modify(AIPlayLayer, PlayLayer) {
             session.tick = 0; session.progress = 0;
             if (session.active) m_randomSeed = m_replayRandSeed = m_recordSeed = 0;
         }
+        if (own && (session.active || session.restoreTestMode)) {
+            auto count = gdai::retireAttemptCircles(this);
+            if (count && session.evolution && session.evolution->attempts() < 3)
+                log::info("Retired {} circle effects before reset (actions, timers and delegates cleared)", count);
+        }
         PlayLayer::resetLevel();
         if (own) {
             session.resetting = previousResetting;
@@ -316,6 +322,7 @@ class $modify(AIPlayLayer, PlayLayer) {
     }
     void onQuit() {
         if (session.owner == this) {
+            if (session.active || session.restoreTestMode) gdai::retireAttemptCircles(this);
             session.active = false; cancelRestart(); release();
             transitionGate.cancel();
             session = Session{};
@@ -323,7 +330,10 @@ class $modify(AIPlayLayer, PlayLayer) {
         PlayLayer::onQuit();
     }
     void onExit() {
-        if (session.owner == this) { transitionGate.cancel(); session = Session{}; }
+        if (session.owner == this) {
+            if (session.active || session.restoreTestMode) gdai::retireAttemptCircles(this);
+            transitionGate.cancel(); session = Session{};
+        }
         PlayLayer::onExit();
     }
 };
