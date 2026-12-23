@@ -5,6 +5,7 @@
 #include <Geode/modify/GJBaseGameLayer.hpp>
 #include <Geode/modify/PlayLayer.hpp>
 #include <Geode/modify/PauseLayer.hpp>
+#include "PauseControls.hpp"
 #include "Agent.hpp"
 #include "Sensors.hpp"
 #include "Pacing.hpp"
@@ -293,23 +294,20 @@ class $modify(AIPauseLayer, PauseLayer) {
         controls();
     }
     void controls() {
-        if (auto previous = getChildByID("gd-ai-controls")) previous->removeFromParent();
-        auto menu = CCMenu::create();
-        menu->setPosition({0, 0}); menu->setID("gd-ai-controls");
-        auto size = CCDirector::sharedDirector()->getWinSize();
-        auto button = [&](char const* title, SEL_MenuHandler callback, float x, float y, bool enabled) {
-            auto item = CCMenuItemSpriteExtra::create(ButtonSprite::create(title), this, callback);
-            item->setPosition({x, y}); item->setScale(0.5f); item->setEnabled(enabled);
-            if (!enabled) item->setOpacity(110);
-            menu->addChild(item);
-        };
-        // A different row from GD-Bot so both mods can be installed together.
-        button("Train AI", menu_selector(AIPauseLayer::onTrain), size.width / 2 - 110, 100, !session.active);
-        button("Play best", menu_selector(AIPauseLayer::onPlay), size.width / 2, 100, !session.active);
-        button("Stop AI", menu_selector(AIPauseLayer::onStop), size.width / 2 + 110, 100, session.active);
-        button("GD-AI Settings", menu_selector(AIPauseLayer::onSettings), size.width / 2, 135, true);
-        addChild(menu, 101);
+        gdai::addPauseLauncher(this, "fp.gd-ai/controls", "GD-AI", this,
+            menu_selector(AIPauseLayer::onOpenControls), 1);
     }
+    void onOpenControls(CCObject*) {
+        auto popup = gdai::PauseControls::create(this, "GD-AI",
+            session.active ? "Agent is running" : "Agent is stopped", {
+                {"Train AI", !session.active, [this] { onTrain(nullptr); }},
+                {"Play best", !session.active, [this] { onPlay(nullptr); }},
+                {"Stop AI", session.active, [this] { onStop(nullptr); }},
+                {"Settings", true, [this] { onSettings(nullptr); }}
+            });
+        if (popup) popup->show();
+    }
+
     void onSettings(CCObject*) { geode::openSettingsPopup(Mod::get()); }
     void onStop(CCObject*) { if (session.active) stop("GD-AI stopped"); controls(); }
     void onTrain(CCObject*) { start(true); }

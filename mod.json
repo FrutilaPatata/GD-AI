@@ -3,7 +3,7 @@
     "gd": { "win": "2.2091" },
     "id": "fp.gd-ai",
     "name": "GD-AI",
-    "version": "v0.1.0",
+    "version": "v0.1.1",
     "developer": "Leon",
     "description": "An offline neural agent that learns classic levels by evolving its jump policy.",
     "settings": {

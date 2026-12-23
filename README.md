@@ -10,11 +10,13 @@ No cloud service, API key, Python installation, or ChatGPT subscription is requi
 
 ## How to use
 
+The pause menu has one compact **GD-AI** launcher at the lower left. It opens a separate control panel; actions no longer cover the native resume buttons, music slider or coin indicators. When both mods are installed, their launchers share a small dock in separate slots. Closing the panel returns to the paused level.
+
 1. Install `fp.gd-ai.geode` in your game's `geode/mods` folder and restart Geometry Dash.
 2. Open a classic level in normal mode, without a Start Pos. Stop GD-Bot and disable other input playback/recording mods before starting GD-AI.
-3. Pause and select **Train AI**. The level restarts from 0%; the agent controls jump/hold/release and retries after death.
+3. Pause, open the small **GD-AI** button at the lower left, and select **Train AI** in its panel. The level restarts from 0%; the agent controls jump/hold/release and retries after death.
 4. Read the overlay for the generation, network, attempts, progress and best result. Press **Esc** to pause. **Resume** continues; **Stop AI** stops without restarting.
-5. Select **GD-AI Settings** in the pause menu to configure the next training session. **Training speed** `1` is normal speed; `0` uses as much simulation time as possible while yielding to the UI. Audio is not accelerated.
+5. Select **pause → GD-AI → Settings** to configure the next training session. **Training speed** `1` is normal speed; `0` uses as much simulation time as possible while yielding to the UI. Audio is not accelerated.
 6. After training, use **Play best** to run the saved network once at normal speed. It ends on death, the attempt tick limit, or the native finish signal.
 
 The best model is written immediately after an improved attempt to the mod's save folder, under `models/level-ID-FINGERPRINT.model`. **Continue from saved model** resumes evolution from that champion. Saved models retain their original decision interval. Disable this setting to train a fresh population; an older, higher-scoring file remains until the new population beats it. Models contain a policy, not an SLC replay.
