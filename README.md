@@ -52,3 +52,5 @@ For the mod, install the official Geode CLI and SDK **6.1.0**, set `GEODE_SDK`, 
 The tests check improvement on a reproducible sensor-response learning task, champion preservation, generation transitions, checkpoint precision and invalid data rejection, bounded obstacle selection, and pause/speed pacing. They are not an in-game completion test.
 
 Automatic retries yield to the next frame. Resets and attempt transitions are queued through Geode before the scheduler traverses its targets, rather than rebuilding nodes inside the game-update loop. Stop, a manual reset, a new run or leaving the level cancels old queued work. Pending retries stay paused until Resume.
+
+The initial Start uses a full restart. Subsequent retries use the native normal-mode `resetLevel` route instead of repeatedly clearing full-restart/checkpoint state. The first three resets record read-only scheduler diagnostics in the Geode log, including any active target with an invalid update callback. These diagnostics do not remove callbacks or disable other mods.

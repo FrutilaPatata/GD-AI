@@ -1,3 +1,10 @@
+# v0.1.3
+
+- Use the normal native resetLevel path for retries after the initial full restart.
+- Keep next-frame scheduling, deterministic seeds and reset warmup guards.
+- Add bounded, read-only Windows scheduler diagnostics before/after the first three resets.
+- Report invalid active update targets instead of silently skipping or modifying other mods' callbacks.
+
 # v0.1.2
 
 - Defer automatic attempt transitions to Geode's next-frame main-thread queue, before scheduler traversal.

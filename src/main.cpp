@@ -7,6 +7,7 @@
 #include <Geode/modify/PauseLayer.hpp>
 #include "PauseControls.hpp"
 #include "DeferredGate.hpp"
+#include "SchedulerAudit.hpp"
 #include "Agent.hpp"
 #include "Sensors.hpp"
 #include "Pacing.hpp"
@@ -19,6 +20,8 @@ using namespace geode::prelude;
 namespace {
 struct Session {
     PlayLayer* owner = nullptr;
+    bool initialReset = true;
+    gdai::SchedulerAudit schedulerAudit;
     std::unique_ptr<gdai::Evolution> evolution;
     gdai::Brain playback;
     gdai::Pacing pacing;
@@ -66,8 +69,15 @@ void restartNow() {
     session.awaitingReset = false;
     cancelRestart();
     session.resetting = true;
-    owner->fullReset();
-    if (session.owner == owner) session.resetting = false;
+    bool initial = session.initialReset;
+    session.initialReset = false;
+    session.schedulerAudit.inspect("before restart");
+    if (initial) owner->fullReset();
+    else owner->resetLevel(); // Match the native normal-mode death retry.
+    if (session.owner == owner) {
+        session.schedulerAudit.inspect("after restart");
+        session.resetting = false;
+    }
 }
 
 gdai::Observation observe(PlayLayer* layer) {
