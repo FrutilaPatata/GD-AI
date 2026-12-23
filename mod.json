@@ -1,0 +1,18 @@
+{
+    "geode": "6.1.0",
+    "gd": { "win": "2.2091" },
+    "id": "fp.gd-ai",
+    "name": "GD-AI",
+    "version": "v0.1.0",
+    "developer": "Leon",
+    "description": "An offline neural agent that learns classic levels by evolving its jump policy.",
+    "settings": {
+        "population": {"type": "int", "name": "Population size", "description": "Networks evaluated per generation. Applies to the next Train.", "default": 32, "min": 8, "max": 256},
+        "mutation": {"type": "float", "name": "Mutation strength", "description": "Weight mutation standard deviation. Applies to the next Train.", "default": 0.15, "min": 0.01, "max": 2.0},
+        "decision-ticks": {"type": "int", "name": "Ticks per decision", "description": "One decision every N physics ticks at 240 TPS. Lower values give finer control. Saved models keep their own value.", "default": 4, "min": 1, "max": 60},
+        "training-speed": {"type": "float", "name": "Training speed", "description": "Simulation rate during training. 1 = normal, 0 = maximum PC speed. Play best always runs at 1x. Native speed portals keep working.", "default": 1.0, "min": 0.0, "max": 100.0},
+        "max-ticks": {"type": "int", "name": "Maximum ticks per attempt", "description": "Stop stalled attempts after this many 240 TPS ticks. 0 = unlimited; the native finish is always detected.", "default": 144000, "min": 0, "max": 10000000},
+        "max-attempts": {"type": "int", "name": "Maximum training attempts", "description": "0 = unlimited. Training stops on a native finish or when this limit is reached.", "default": 0, "min": 0, "max": 100000000},
+        "load-best": {"type": "bool", "name": "Continue from saved model", "description": "Load this level's best network when starting training. Off starts a new population; older better saves are retained until a new record.", "default": true}
+    }
+}

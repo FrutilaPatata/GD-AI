@@ -1,0 +1,113 @@
+#include "Agent.hpp"
+#include "Sensors.hpp"
+#include "Pacing.hpp"
+#include <iostream>
+#include <sstream>
+#include <string>
+
+namespace {
+void check(bool condition, char const* message) {
+    if (!condition) throw std::runtime_error(message);
+}
+template<class F> void rejects(F&& function) {
+    bool rejected = false;
+    try { function(); } catch (std::exception const&) { rejected = true; }
+    check(rejected, "invalid data was accepted");
+}
+void models() {
+    gdai::Evolution trainer(8, .15, 17);
+    auto fingerprint = gdai::levelFingerprint("level-data-a");
+    check(fingerprint != gdai::levelFingerprint("level-data-b"), "edited level shares model key");
+    gdai::Model model{fingerprint, 3, 42.5, trainer.current()};
+    std::stringstream stream;
+    gdai::writeModel(stream, model);
+    auto loaded = gdai::readModel(stream, fingerprint);
+    check(loaded.brain.weights == model.brain.weights, "model weights lost precision");
+    check(loaded.decisionTicks == 3 && loaded.fitness == 42.5, "model metadata changed");
+    auto text = stream.str();
+    rejects([&] { std::istringstream input(text); gdai::readModel(input, fingerprint + 1); });
+    rejects([&] { std::istringstream input(text.substr(0, text.size() / 2)); gdai::readModel(input, fingerprint); });
+    rejects([&] { std::istringstream input(text + "unexpected"); gdai::readModel(input, fingerprint); });
+    rejects([&] { std::istringstream input("GD-AI-1 48 16 0 0 0"); gdai::readModel(input, 0); });
+    rejects([&] { gdai::Evolution invalid(1); });
+    auto broken = model.brain;
+    broken.weights[0] = std::numeric_limits<double>::infinity();
+    rejects([&] { trainer.seedChampion(broken, 30); });
+}
+void learning() {
+    // A reproducible sensor-response task, not a claim of solving GD: hold
+    // for obstacles below and release for obstacles above. Fitness rewards
+    // the network's predictions; no target action is built into the trainer.
+    auto fitness = [](gdai::Brain const& brain) {
+        double error = 0;
+        for (int i = 0; i < 12; ++i) {
+            gdai::Observation observation{};
+            double height = (i - 5.5) / 6;
+            observation[19] = height;
+            observation[18] = .2 + (i % 3) * .1;
+            error += std::abs(brain.evaluate(observation) - (height < 0 ? 1 : -1));
+        }
+        return 99.0 * (1.0 - error / 24);
+    };
+    gdai::Evolution evolution(32, .2, 12345);
+    double initial = -1;
+    for (int i = 0; i < 32 * 120; ++i) {
+        evolution.finish(fitness(evolution.current()));
+        if (i == 31) initial = evolution.bestFitness();
+    }
+    check(evolution.generation() == 121 && evolution.individual() == 1, "generation boundaries wrong");
+    check(evolution.bestFitness() > initial + 5, "selection and mutation did not improve the policy");
+    check(evolution.bestFitness() > 90, "policy did not learn sensor response");
+    auto best = evolution.best().weights;
+    auto record = evolution.bestFitness();
+    for (int i = 0; i < 64; ++i) evolution.finish(0);
+    check(evolution.best().weights == best && evolution.bestFitness() == record, "regression replaced champion");
+    std::cout << "Sensor-response learning: " << initial << "% -> " << record << "%\n";
+    gdai::Evolution clone(8, .15, 5);
+    clone.seedChampion(evolution.best(), record);
+    check(clone.current().weights == best, "loaded champion not evaluated first");
+    clone.finish(100, false);
+    check(clone.bestFitness() < 100, "rounded percent counted as native completion");
+    clone.finish(0, true);
+    check(clone.bestFitness() == 100, "native completion not rewarded");
+    gdai::Brain idle;
+    gdai::Observation input{};
+    check(!idle.held(input, false) && idle.held(input, true), "hysteresis does not preserve state");
+    input[0] = std::numeric_limits<double>::quiet_NaN();
+    check(std::isfinite(evolution.best().evaluate(input)), "NaN observation escaped sanitization");
+}
+void sensors() {
+    gdai::Neighbors neighbors;
+    neighbors.add({900, 0, 20, 20, 1});
+    neighbors.add({30, 0, 20, 20, 1});
+    neighbors.add({10, -20, 10, 10, .5});
+    neighbors.add({std::numeric_limits<double>::quiet_NaN(), 0, 10, 10, 1});
+    gdai::Observation input{};
+    neighbors.encode(input);
+    check(input[18] == 10.0 / 420 && input[22] == .5, "nearest solid not first");
+    check(input[23] == 30.0 / 420 && input[27] == 1, "nearest hazard lost");
+    check(input[28] == 0 && input[32] == 0, "out of range object entered sensors");
+    gdai::Neighbors crowded;
+    for (int i = 100; i >= 1; --i) crowded.add({double(i), 0, 1, 1, 1});
+    crowded.encode(input);
+    check(input[18] == 1.0 / 420 && input[43] == 6.0 / 420, "bounded neighbor selection failed");
+}
+void pacing() {
+    gdai::Pacing pacing;
+    pacing.setSpeed(2);
+    check(pacing.beginFrame(1.0 / 60), "pacing rejected frame");
+    int updates = 0;
+    while (pacing.takeUpdate(1.0 / 60)) ++updates;
+    check(updates == 2, "2x pacing incorrect");
+    pacing.pause();
+    check(!pacing.beginFrame(10), "pause advanced simulation");
+    pacing.resume();
+    check(!pacing.beginFrame(10), "resume consumed paused time");
+    pacing.setSpeed(0);
+    check(pacing.maximum() && pacing.beginFrame(.01) && pacing.takeUpdate(.01), "maximum pacing failed");
+}
+}
+int main() {
+    try { models(); learning(); sensors(); pacing(); std::cout << "All GD-AI core tests passed\n"; }
+    catch (std::exception const& error) { std::cerr << error.what() << '\n'; return 1; }
+}

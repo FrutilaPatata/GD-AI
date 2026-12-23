@@ -1,0 +1,47 @@
+name: Build and test GD-AI
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  core:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out source with repository hash format
+        shell: bash
+        env:
+          SOURCE_REPOSITORY: ${{ github.server_url }}/${{ github.repository }}.git
+          SOURCE_REF: ${{ github.ref }}
+          SOURCE_COMMIT: ${{ github.sha }}
+        run: |
+          git clone --no-checkout "$SOURCE_REPOSITORY" .
+          git fetch --depth=1 origin "$SOURCE_REF"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
+      - run: cmake -S . -B build-tests -DGDAI_TESTS_ONLY=ON -DCMAKE_BUILD_TYPE=Debug
+      - run: cmake --build build-tests --parallel 2
+      - run: ctest --test-dir build-tests --output-on-failure
+  windows:
+    runs-on: windows-latest
+    steps:
+      - name: Check out source with repository hash format
+        shell: bash
+        env:
+          SOURCE_REPOSITORY: ${{ github.server_url }}/${{ github.repository }}.git
+          SOURCE_REF: ${{ github.ref }}
+          SOURCE_COMMIT: ${{ github.sha }}
+        run: |
+          git clone --no-checkout "$SOURCE_REPOSITORY" .
+          git fetch --depth=1 origin "$SOURCE_REF"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
+      - uses: geode-sdk/build-geode-mod@main
+        id: build
+        with:
+          sdk: given
+          target: Win64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GD-AI-Windows
+          path: ${{ steps.build.outputs.build-output }}

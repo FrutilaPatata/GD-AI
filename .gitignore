@@ -1,0 +1,4 @@
+/build*/
+*.geode
+*.model
+*.model.tmp

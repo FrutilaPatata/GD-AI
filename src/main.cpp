@@ -1,0 +1,369 @@
+#include <Geode/Geode.hpp>
+#include <Geode/ui/GeodeUI.hpp>
+#include <Geode/ui/Notification.hpp>
+#include <Geode/binding/LevelSettingsObject.hpp>
+#include <Geode/modify/GJBaseGameLayer.hpp>
+#include <Geode/modify/PlayLayer.hpp>
+#include <Geode/modify/PauseLayer.hpp>
+#include "Agent.hpp"
+#include "Sensors.hpp"
+#include "Pacing.hpp"
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+
+using namespace geode::prelude;
+namespace {
+struct Session {
+    PlayLayer* owner = nullptr;
+    std::unique_ptr<gdai::Evolution> evolution;
+    gdai::Brain playback;
+    gdai::Pacing pacing;
+    Ref<CCLabelBMFont> status;
+    std::filesystem::path modelPath;
+    uint64_t fingerprint = 0, tick = 0, maxTicks = 0, maxAttempts = 0;
+    int decisionTicks = 4;
+    double progress = 0, savedFitness = -1;
+    bool active = false, training = false, injecting = false, held = false;
+    bool resetting = false, pending = false, completed = false, resync = false;
+    bool originalTestMode = false, restoreTestMode = false;
+} session;
+
+bool ours(GJBaseGameLayer* layer) { return session.owner && layer == static_cast<GJBaseGameLayer*>(session.owner); }
+bool paused() { return session.owner && (session.owner->m_isPaused || session.pacing.paused()); }
+
+void cancelRestart() {
+    if (!session.owner) return;
+    auto method = static_cast<void (CCObject::*)()>(&PlayLayer::delayedResetLevel);
+    session.owner->unschedule(reinterpret_cast<cocos2d::SEL_SCHEDULE>(method));
+}
+void release() {
+    if (!session.owner) return;
+    session.injecting = true;
+    session.owner->handleButton(false, 1, true);
+    session.injecting = false;
+    session.held = false;
+}
+void stop(std::string const& message) {
+    session.active = false;
+    session.pending = false;
+    cancelRestart();
+    release();
+    if (session.status) { session.status->removeFromParent(); session.status = nullptr; }
+    log::info("GD-AI: {}", message);
+    Notification::create(message, NotificationIcon::Info, 4.f)->show();
+}
+void restart() {
+    if (!session.owner) return;
+    auto owner = session.owner;
+    cancelRestart();
+    session.resetting = true;
+    owner->fullReset();
+    if (session.owner == owner) session.resetting = false;
+}
+
+gdai::Observation observe(PlayLayer* layer) {
+    gdai::Observation result{};
+    auto p = layer->m_player1;
+    if (!p) return result;
+    auto x = p->getPositionX(), y = p->getPositionY();
+    result[0] = layer->getCurrentPercent() / 100.0;
+    result[1] = std::clamp(double(y) / 900.0, -1.0, 1.0);
+    result[2] = std::clamp(p->m_yVelocity / 20.0, -1.0, 1.0);
+    result[3] = p->m_isOnGround ? 1 : -1;
+    result[4] = p->m_isUpsideDown ? -1 : 1;
+    result[5] = double(p->m_playerSpeed) / 1.6;
+    result[6] = session.held ? 1 : -1;
+    result[7] = std::sin(double(session.tick) / 30.0);
+    result[8] = std::cos(double(session.tick) / 30.0);
+    size_t mode = p->m_isShip ? 1 : p->m_isBall ? 2 : p->m_isBird ? 3 : p->m_isDart ? 4 :
+        p->m_isRobot ? 5 : p->m_isSpider ? 6 : p->m_isSwing ? 7 : 0;
+    result[9 + mode] = 1;
+    result[17] = p->m_vehicleSize;
+    gdai::Neighbors neighbors;
+    if (layer->m_objects) for (auto object : CCArrayExt<GameObject*>(layer->m_objects)) {
+        if (!object || object->m_isDisabled || object->m_isDisabled2) continue;
+        double kind = 0;
+        switch (object->m_objectType) {
+            case GameObjectType::Hazard: case GameObjectType::AnimatedHazard: kind = 1; break;
+            case GameObjectType::Solid: case GameObjectType::Breakable: kind = 0.5; break;
+            case GameObjectType::Slope: kind = -0.5; break;
+            default: continue;
+        }
+        // Read current bounds, so moving obstacles are not frozen at level load.
+        auto rect = object->getObjectRect();
+        auto dx = rect.getMidX() - x;
+        if (p->m_isGoingLeft) dx = -dx;
+        neighbors.add({dx, rect.getMidY() - y, rect.size.width, rect.size.height, kind});
+    }
+    neighbors.encode(result);
+    return result;
+}
+
+void saveChampion() {
+    auto& evolution = *session.evolution;
+    if (!evolution.hasBest() || evolution.bestFitness() <= session.savedFitness) return;
+    std::filesystem::create_directories(session.modelPath.parent_path());
+    auto temporary = session.modelPath; temporary += ".tmp";
+    auto backup = session.modelPath; backup += ".bak";
+    {
+        std::ofstream file(temporary, std::ios::trunc | std::ios::binary);
+        file.exceptions(std::ios::failbit | std::ios::badbit);
+        gdai::writeModel(file, {session.fingerprint, session.decisionTicks, evolution.bestFitness(), evolution.best()});
+        file.close();
+    }
+    // Windows rename does not replace an existing destination. Keep the last
+    // good checkpoint until the complete new file is in place.
+    bool hadPrevious = std::filesystem::exists(session.modelPath);
+    if (hadPrevious) {
+        std::filesystem::remove(backup);
+        std::filesystem::rename(session.modelPath, backup);
+    }
+    try { std::filesystem::rename(temporary, session.modelPath); }
+    catch (...) {
+        if (hadPrevious) std::filesystem::rename(backup, session.modelPath);
+        throw;
+    }
+    session.savedFitness = evolution.bestFitness();
+    log::info("Saved best network: {:.3f}% -> {}", session.savedFitness, session.modelPath.string());
+}
+
+void finishEpisode() {
+    if (!session.active || !session.pending) return;
+    auto completed = session.completed;
+    session.pending = false;
+    cancelRestart();
+    release();
+    if (!session.training) {
+        stop(completed ? "GD-AI: best model reached the finish!" : "GD-AI: best model attempt ended");
+        return;
+    }
+    auto& evolution = *session.evolution;
+    bool improved = evolution.finish(session.progress, completed);
+    if (improved) {
+        try { saveChampion(); }
+        catch (std::exception const& error) {
+            log::error("Could not save network: {}", error.what());
+            stop("GD-AI: model save failed; check the log");
+            return;
+        }
+    }
+    if (completed) { stop("GD-AI: level completed! Best model saved."); return; }
+    if (session.maxAttempts && evolution.attempts() >= session.maxAttempts) {
+        stop("GD-AI: training attempt limit reached"); return;
+    }
+    restart();
+}
+
+void drawStatus() {
+    if (!session.status) {
+        session.status = CCLabelBMFont::create("", "chatFont.fnt");
+        session.status->setAnchorPoint({0, 1});
+        session.status->setPosition({8, CCDirector::sharedDirector()->getWinSize().height - 8});
+        session.owner->addChild(session.status, 10000);
+        session.status->setID("gd-ai-status");
+    }
+    std::string text;
+    if (session.training) {
+        auto& e = *session.evolution;
+        text = fmt::format("GD-AI | Gen {} | Network {}/{} | Attempts {}\nProgress {:.2f}% | Best {:.2f}% | Tick {} | Rate {}x\nNative speed {:.2f} | Esc: pause",
+            e.generation(), e.individual(), e.population(), e.attempts(), session.progress,
+            std::max(0.0, e.bestFitness()), session.tick, session.pacing.speed(),
+            session.owner->m_player1 ? session.owner->m_player1->m_playerSpeed : 0.f);
+    } else text = fmt::format("GD-AI | Play best | {:.2f}% | Tick {}\nEsc: pause", session.progress, session.tick);
+    session.status->setString(text.c_str());
+    auto width = session.status->getContentSize().width;
+    session.status->setScale(width > 0 ? std::min(0.5f, (CCDirector::sharedDirector()->getWinSize().width - 16) / width) : 0.5f);
+}
+}
+
+class $modify(AICommands, GJBaseGameLayer) {
+    void handleButton(bool down, int button, bool player1) {
+        if (ours(this) && session.active && !session.injecting) return;
+        GJBaseGameLayer::handleButton(down, button, player1);
+    }
+    void processCommands(float dt, bool halfTick, bool lastTick) {
+        if (ours(this) && session.active && !session.resetting && !session.pending && !paused()) {
+            if (halfTick || !std::isfinite(dt) || std::abs(dt - 1.f / 240.f) > 0.00001f) {
+                stop("GD-AI: requires native 240 TPS without half ticks");
+            } else if (session.maxTicks && session.tick >= session.maxTicks) {
+                session.pending = true;
+            } else if (m_player1 && !m_player1->m_isDead) {
+                auto progress = session.owner->getCurrentPercent();
+                if (std::isfinite(progress)) session.progress = std::max(session.progress, double(progress));
+                bool held = session.held;
+                if (session.tick % session.decisionTicks == 0) {
+                    auto& brain = session.training ? session.evolution->current() : session.playback;
+                    held = brain.held(observe(session.owner), session.held);
+                }
+                if (session.resync || held != session.held) {
+                    session.injecting = true;
+                    GJBaseGameLayer::handleButton(held, 1, true);
+                    session.injecting = false;
+                }
+                session.resync = false;
+                session.held = held;
+                ++session.tick;
+            }
+        }
+        GJBaseGameLayer::processCommands(dt, halfTick, lastTick);
+    }
+    void update(float dt) {
+        if (!ours(this) || !session.active || session.resetting) { GJBaseGameLayer::update(dt); return; }
+        if (paused() || !session.pacing.beginFrame(dt)) return;
+        auto stepDt = std::min(dt, 1.f / 30.f);
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(20);
+        if (session.pending) finishEpisode();
+        while (ours(this) && session.active && !paused() && session.pacing.takeUpdate(stepDt)) {
+            GJBaseGameLayer::update(stepDt);
+            // Finish/reset only AFTER the entire physics batch returns.
+            if (ours(this) && session.active && session.pending) finishEpisode();
+            if (std::chrono::steady_clock::now() >= deadline) break;
+        }
+        if (ours(this) && session.active) drawStatus();
+    }
+};
+
+class $modify(AIPlayLayer, PlayLayer) {
+    void pauseGame(bool unfocused) {
+        bool active = session.owner == this && session.active;
+        if (active) { session.pacing.pause(); cancelRestart(); }
+        PlayLayer::pauseGame(unfocused);
+        if (active && !m_isPaused && session.active) session.pacing.resume();
+    }
+    void resume() {
+        bool active = session.owner == this && session.active;
+        PlayLayer::resume();
+        if (active && session.active) { session.pacing.resume(); session.resync = true; }
+    }
+    void resetLevel() {
+        bool own = session.owner == this;
+        bool previousResetting = session.resetting;
+        if (own) {
+            release();
+            session.resetting = true;
+            session.pending = session.completed = session.resync = false;
+            session.tick = 0; session.progress = 0;
+            if (session.active) m_randomSeed = m_replayRandSeed = m_recordSeed = 0;
+        }
+        PlayLayer::resetLevel();
+        if (own) {
+            session.resetting = previousResetting;
+            if (session.active) { m_isTestMode = true; m_randomSeed = m_replayRandSeed = m_recordSeed = 0; }
+            else if (session.restoreTestMode) { m_isTestMode = session.originalTestMode; session.restoreTestMode = false; }
+        }
+    }
+    void destroyPlayer(PlayerObject* player, GameObject* object) {
+        PlayLayer::destroyPlayer(player, object);
+        if (session.owner == this && session.active && !session.resetting && player->m_isDead && !session.pending) {
+            session.pending = true;
+            cancelRestart();
+        }
+    }
+    void playEndAnimationToPos(CCPoint position) {
+        if (session.owner == this && session.active) {
+            if (!session.resetting && !session.pending && !paused()) {
+                session.completed = true; session.pending = true;
+            }
+            return;
+        }
+        PlayLayer::playEndAnimationToPos(position);
+    }
+    void levelComplete() {
+        if (session.owner == this && (session.active || session.restoreTestMode)) return;
+        PlayLayer::levelComplete();
+    }
+    void onQuit() {
+        if (session.owner == this) {
+            session.active = false; cancelRestart(); release();
+            session = Session{};
+        }
+        PlayLayer::onQuit();
+    }
+    void onExit() {
+        if (session.owner == this) session = Session{};
+        PlayLayer::onExit();
+    }
+};
+
+class $modify(AIPauseLayer, PauseLayer) {
+    void customSetup() {
+        PauseLayer::customSetup();
+        controls();
+    }
+    void controls() {
+        if (auto previous = getChildByID("gd-ai-controls")) previous->removeFromParent();
+        auto menu = CCMenu::create();
+        menu->setPosition({0, 0}); menu->setID("gd-ai-controls");
+        auto size = CCDirector::sharedDirector()->getWinSize();
+        auto button = [&](char const* title, SEL_MenuHandler callback, float x, float y, bool enabled) {
+            auto item = CCMenuItemSpriteExtra::create(ButtonSprite::create(title), this, callback);
+            item->setPosition({x, y}); item->setScale(0.5f); item->setEnabled(enabled);
+            if (!enabled) item->setOpacity(110);
+            menu->addChild(item);
+        };
+        // A different row from GD-Bot so both mods can be installed together.
+        button("Train AI", menu_selector(AIPauseLayer::onTrain), size.width / 2 - 110, 100, !session.active);
+        button("Play best", menu_selector(AIPauseLayer::onPlay), size.width / 2, 100, !session.active);
+        button("Stop AI", menu_selector(AIPauseLayer::onStop), size.width / 2 + 110, 100, session.active);
+        button("GD-AI Settings", menu_selector(AIPauseLayer::onSettings), size.width / 2, 135, true);
+        addChild(menu, 101);
+    }
+    void onSettings(CCObject*) { geode::openSettingsPopup(Mod::get()); }
+    void onStop(CCObject*) { if (session.active) stop("GD-AI stopped"); controls(); }
+    void onTrain(CCObject*) { start(true); }
+    void onPlay(CCObject*) { start(false); }
+    void start(bool training) {
+        if (session.active) return;
+        auto play = PlayLayer::get();
+        if (!play || !play->m_level) return;
+        if (play->m_isPlatformer || play->m_isPracticeMode || play->m_startPosObject ||
+            (play->m_levelSettings && play->m_levelSettings->m_twoPlayerMode)) {
+            FLAlertLayer::create("GD-AI", "Use a classic level in normal mode without a Start Pos or independent two-player controls.", "OK")->show();
+            return;
+        }
+        bool originalTestMode = session.owner == play && session.restoreTestMode ? session.originalTestMode : play->m_isTestMode;
+        session = Session{};
+        session.owner = play; session.training = training;
+        session.originalTestMode = originalTestMode;
+        session.restoreTestMode = true;
+        session.fingerprint = gdai::levelFingerprint(play->m_level->m_levelString);
+        session.modelPath = std::filesystem::path(Mod::get()->getSaveDir().string()) / "models" /
+            fmt::format("level-{}-{}.model", play->m_level->m_levelID.value(), session.fingerprint);
+        try {
+            auto mod = Mod::get();
+            session.decisionTicks = int(mod->getSettingValue<int64_t>("decision-ticks"));
+            session.maxTicks = mod->getSettingValue<int64_t>("max-ticks");
+            session.maxAttempts = mod->getSettingValue<int64_t>("max-attempts");
+            session.pacing.setSpeed(training ? mod->getSettingValue<double>("training-speed") : 1.0);
+            auto seed = uint64_t(std::chrono::high_resolution_clock::now().time_since_epoch().count());
+            session.evolution = std::make_unique<gdai::Evolution>(mod->getSettingValue<int64_t>("population"),
+                mod->getSettingValue<double>("mutation"), seed);
+            auto backup = session.modelPath; backup += ".bak";
+            if (!std::filesystem::exists(session.modelPath) && std::filesystem::exists(backup))
+                std::filesystem::rename(backup, session.modelPath);
+            if (std::filesystem::exists(session.modelPath)) {
+                std::ifstream file(session.modelPath, std::ios::binary);
+                auto model = gdai::readModel(file, session.fingerprint);
+                session.savedFitness = model.fitness;
+                if (!training || mod->getSettingValue<bool>("load-best")) {
+                    session.decisionTicks = model.decisionTicks;
+                    session.evolution->seedChampion(model.brain, model.fitness);
+                    session.playback = model.brain;
+                }
+            } else if (!training) {
+                FLAlertLayer::create("GD-AI", "No saved model for this version of the level. Use Train AI first.", "OK")->show();
+                return;
+            }
+        } catch (std::exception const& error) {
+            log::error("Cannot start GD-AI: {}", error.what());
+            FLAlertLayer::create("GD-AI", "Could not load the model or settings. Check the Geode log. Existing models were kept.", "OK")->show();
+            return;
+        }
+        session.active = true; play->m_isTestMode = true;
+        log::info("GD-AI started: training={}, model={}, decision ticks={}", training, session.modelPath.string(), session.decisionTicks);
+        onResume(nullptr);
+        restart();
+    }
+};
