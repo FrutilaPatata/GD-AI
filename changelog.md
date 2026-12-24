@@ -1,3 +1,10 @@
+# v0.1.7
+
+- Fix the input-release helper name colliding with the inherited CCObject::release method inside PlayLayer hooks.
+- Qualify every input-release call explicitly, so reset and quit release the jump button without decrementing the level reference count.
+- Document the v0.1.6 crash evidence and the C++ name-lookup cause. In-game retry validation remains required.
+- Leave GD-Bot unchanged.
+
 # v0.1.6
 
 - Retain the AI-controlled PlayLayer for the session and keep it alive through exit callbacks.

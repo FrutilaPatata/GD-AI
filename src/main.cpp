@@ -52,7 +52,8 @@ void cancelRestart() {
     auto method = static_cast<void (CCObject::*)()>(&PlayLayer::delayedResetLevel);
     session.owner->unschedule(reinterpret_cast<cocos2d::SEL_SCHEDULE>(method));
 }
-void release() {
+// Use an explicit global helper name: CCObject::release() frees the level.
+void releaseBotInput() {
     if (!session.owner) return;
     session.injecting = true;
     session.owner->handleButton(false, 1, true);
@@ -70,7 +71,7 @@ void stop(std::string const& message) {
     session.pending = false;
     session.awaitingReset = false;
     if (!nativeDeath) cancelRestart();
-    if (session.owner && PlayLayer::get() == session.owner) release();
+    if (session.owner && PlayLayer::get() == session.owner) ::releaseBotInput();
     else session.held = false;
     if (session.status) { session.status->removeFromParent(); session.status = nullptr; }
     log::info("GD-AI: {}", message);
@@ -167,7 +168,7 @@ void finishEpisode() {
     session.pending = false;
     if (nativeDeath && !session.nativeRetry.takeResult()) return;
     if (!nativeDeath) cancelRestart();
-    release();
+    ::releaseBotInput();
     if (!session.training) {
         stop(completed ? "GD-AI: best model reached the finish!" : "GD-AI: best model attempt ended");
         return;
@@ -331,7 +332,7 @@ class $modify(AIPlayLayer, PlayLayer) {
             session.nativeRetry.reset();
             session.pacing.setSpeed(session.pacing.speed());
             session.awaitingReset = false;
-            release();
+            ::releaseBotInput();
             session.resetting = true;
             session.pending = session.completed = session.resync = false;
             session.tick = 0; session.progress = 0;
@@ -385,7 +386,7 @@ class $modify(AIPlayLayer, PlayLayer) {
                 gdai::retirePlayerActions(this);
                 gdai::retireAttemptCircles(this);
             }
-            session.active = false; cancelRestart(); release();
+            session.active = false; cancelRestart(); ::releaseBotInput();
             transitionGate.cancel();
             session = Session{};
         }

@@ -66,3 +66,5 @@ While a bot is active, a small Windows exception observer can save `diagnostics/
 Start is blocked while the player is already dead: Resume, let the native death retry finish, then pause and start the bot. This also prevents Stop followed by Start from competing with an old death callback.
 
 The AI keeps a strong reference to its controlled level until the session is cleared on level exit or a new Start. Before assisted resets and exit it cancels queued actions on the players and their child nodes, without cancelling their scheduled updates or unrelated level-object actions. A delayed player circle callback is rejected if its level no longer matches the active controller; the agent stops on lost context and never writes a replacement into the game's global level pointer. Owner reference counts and parent/global-owner addresses are logged around the first resets.
+
+The reset and quit hooks call `::releaseBotInput()` explicitly. This releases the jump button; it must never be replaced with an unqualified `release()`, which resolves to the inherited `CCObject::release()` and can destroy the level after repeated attempts.
