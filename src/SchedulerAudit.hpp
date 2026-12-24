@@ -1,5 +1,8 @@
 #pragma once
 #include <Geode/Geode.hpp>
+#include <Geode/binding/GameManager.hpp>
+#include <Geode/binding/PlayLayer.hpp>
+#include <Geode/binding/PlayerObject.hpp>
 #ifdef GEODE_IS_WINDOWS
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -26,6 +29,8 @@ class SchedulerAudit {
     unsigned m_snapshots = 0;
     bool m_inspecting = false;
     char const* m_stage = "armed";
+    uintptr_t m_owner = 0, m_parent = 0, m_globalSlot = 0, m_spawnPc = 0;
+    unsigned m_ownerReferences = 0;
     template<class T> static bool read(uintptr_t address, T& value) {
         SIZE_T bytes = 0;
         return address && ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<void const*>(address),
@@ -57,16 +62,36 @@ class SchedulerAudit {
     }
 public:
     void stage(char const* value) { m_stage = value; }
+    void observeOwner(PlayLayer* layer) {
+        if (!layer) return;
+        m_owner = reinterpret_cast<uintptr_t>(layer);
+        m_parent = reinterpret_cast<uintptr_t>(layer->getParent());
+        m_ownerReferences = layer->retainCount();
+        m_globalSlot = reinterpret_cast<uintptr_t>(&GameManager::get()->m_playLayer);
+        m_spawnPc = reinterpret_cast<uintptr_t>(GetModuleHandleW(L"GeometryDash.exe")) + 0x4f59cc;
+        for (cocos2d::CCObject* object : {static_cast<cocos2d::CCObject*>(layer),
+                static_cast<cocos2d::CCObject*>(layer->m_player1), static_cast<cocos2d::CCObject*>(layer->m_player2)}) {
+            if (!object) continue;
+            auto address = reinterpret_cast<uintptr_t>(object);
+            Target target;
+            if (read(address, target.vtable) && read(target.vtable + 32, target.update)) {
+                target.module = module(target.vtable); target.type = typeName(target.vtable);
+                m_previous[address] = std::move(target);
+            }
+        }
+    }
     void writeFailure(HANDLE file, CONTEXT const& context) const noexcept {
         char buffer[4096]{};
-        uintptr_t vtable = 0, update = 0;
-        read(uintptr_t(context.Rcx), vtable);
+        uintptr_t vtable = 0, update = 0, currentOwner = 0;
+        uintptr_t targetAddress = context.Rip == m_spawnPc ? uintptr_t(context.Rsi) : uintptr_t(context.Rcx);
+        read(m_globalSlot, currentOwner);
+        read(targetAddress, vtable);
         read(vtable + 4 * sizeof(void*), update);
         char const* type = "not observed";
         char const* owner = "not observed";
         uintptr_t oldVtable = 0, oldUpdate = 0;
         if (!m_inspecting) {
-            auto known = m_previous.find(uintptr_t(context.Rcx));
+            auto known = m_previous.find(targetAddress);
             if (known != m_previous.end()) {
                 type = known->second.type.c_str(); owner = known->second.module.c_str();
                 oldVtable = known->second.vtable; oldUpdate = known->second.update;
@@ -74,12 +99,14 @@ public:
         }
         int count = std::snprintf(buffer, sizeof(buffer),
             "gdai runtime crash diagnostics (read-only)\r\nStage: %s\r\n"
-            "RIP: 0x%llx\r\nRCX target: 0x%llx\r\nRAX: 0x%llx\r\nRBX: 0x%llx\r\n"
+            "RIP: 0x%llx\r\nTarget: 0x%llx\r\nRAX: 0x%llx\r\nRBX: 0x%llx\r\n"
+            "Owner: 0x%llx\r\nCurrent global owner: 0x%llx\r\nLast parent: 0x%llx\r\nLast owner references: %u\r\n"
             "Current vtable: 0x%llx\r\nCurrent update: 0x%llx\r\n"
             "Last observed class: %s\r\nLast observed module: %s\r\n"
             "Last vtable: 0x%llx\r\nLast update: 0x%llx\r\n",
-            m_stage, (unsigned long long)context.Rip, (unsigned long long)context.Rcx,
+            m_stage, (unsigned long long)context.Rip, (unsigned long long)targetAddress,
             (unsigned long long)context.Rax, (unsigned long long)context.Rbx,
+            (unsigned long long)m_owner, (unsigned long long)currentOwner, (unsigned long long)m_parent, m_ownerReferences,
             (unsigned long long)vtable, (unsigned long long)update, type, owner,
             (unsigned long long)oldVtable, (unsigned long long)oldUpdate);
         if (count > 0) {
@@ -88,7 +115,7 @@ public:
         }
     }
     void inspect(char const* stage) {
-        // Two snapshots per reset, for the first three resets only.
+        // Bounded snapshots of the first few assisted transitions.
         m_stage = stage;
         if (m_snapshots >= 16) return;
         ++m_snapshots;

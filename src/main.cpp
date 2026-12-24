@@ -4,6 +4,7 @@
 #include <Geode/binding/LevelSettingsObject.hpp>
 #include <Geode/modify/GJBaseGameLayer.hpp>
 #include <Geode/modify/PlayLayer.hpp>
+#include <Geode/modify/PlayerObject.hpp>
 #include <Geode/modify/PauseLayer.hpp>
 #include "PauseControls.hpp"
 #include "DeferredGate.hpp"
@@ -23,6 +24,7 @@ using namespace geode::prelude;
 namespace {
 struct Session {
     PlayLayer* owner = nullptr;
+    Ref<PlayLayer> ownerLifetime;
     bool initialReset = true;
     gdai::NativeRetry nativeRetry;
     gdai::SchedulerAudit schedulerAudit;
@@ -58,6 +60,8 @@ void release() {
     session.held = false;
 }
 void stop(std::string const& message) {
+    if (session.owner && session.ownerLifetime.data() == session.owner)
+        gdai::retirePlayerActions(session.owner);
     runtimeCrash.disarm();
     bool nativeDeath = session.nativeRetry.waiting();
     session.nativeRetry.reset();
@@ -66,7 +70,8 @@ void stop(std::string const& message) {
     session.pending = false;
     session.awaitingReset = false;
     if (!nativeDeath) cancelRestart();
-    release();
+    if (session.owner && PlayLayer::get() == session.owner) release();
+    else session.held = false;
     if (session.status) { session.status->removeFromParent(); session.status = nullptr; }
     log::info("GD-AI: {}", message);
     Notification::create(message, NotificationIcon::Info, 4.f)->show();
@@ -260,6 +265,13 @@ class $modify(AICommands, GJBaseGameLayer) {
     }
     void update(float dt) {
         if (!ours(this) || !session.active || session.resetting) { GJBaseGameLayer::update(dt); return; }
+        if (PlayLayer::get() != session.owner) {
+            log::error("AI owner lost its active level: owner={}, global={}, refs={}, parent={}",
+                fmt::ptr(session.owner), fmt::ptr(PlayLayer::get()), session.owner->retainCount(), fmt::ptr(session.owner->getParent()));
+            session.owner->unscheduleUpdate();
+            stop("GD-AI: level context changed; agent stopped");
+            return;
+        }
         if (paused()) return;
         if (session.nativeRetry.waiting()) {
             session.schedulerAudit.stage("waiting for native death reset");
@@ -305,6 +317,13 @@ class $modify(AIPlayLayer, PlayLayer) {
         bool own = session.owner == this;
         bool nativeDeath = own && session.nativeRetry.waiting();
         if (own && session.active && nativeDeath && session.pending) finishEpisode();
+        if (own && (session.active || session.restoreTestMode)) {
+            gdai::retirePlayerActions(this);
+            session.schedulerAudit.observeOwner(this);
+            if (session.evolution && session.evolution->attempts() < 3)
+                log::info("AI owner before reset: owner={}, global={}, refs={}, parent={}",
+                    fmt::ptr(this), fmt::ptr(PlayLayer::get()), retainCount(), fmt::ptr(getParent()));
+        }
         if (own && session.active && nativeDeath) session.schedulerAudit.inspect("before native death reset");
         bool previousResetting = session.resetting;
         if (own) {
@@ -324,6 +343,12 @@ class $modify(AIPlayLayer, PlayLayer) {
                 log::info("Retired {} circle effects before reset (actions, timers and delegates cleared)", count);
         }
         PlayLayer::resetLevel();
+        if (own && (session.active || session.restoreTestMode)) {
+            session.schedulerAudit.observeOwner(this);
+            if (session.evolution && session.evolution->attempts() < 3)
+                log::info("AI owner after reset: owner={}, global={}, refs={}, parent={}",
+                    fmt::ptr(this), fmt::ptr(PlayLayer::get()), retainCount(), fmt::ptr(getParent()));
+        }
         if (own && session.active && nativeDeath) session.schedulerAudit.inspect("after native death reset");
         if (own) {
             session.resetting = previousResetting;
@@ -352,9 +377,14 @@ class $modify(AIPlayLayer, PlayLayer) {
         PlayLayer::levelComplete();
     }
     void onQuit() {
+        Ref<PlayLayer> keepAlive;
         if (session.owner == this) {
+            keepAlive = this;
             runtimeCrash.disarm();
-            if (session.active || session.restoreTestMode) gdai::retireAttemptCircles(this);
+            if (session.active || session.restoreTestMode) {
+                gdai::retirePlayerActions(this);
+                gdai::retireAttemptCircles(this);
+            }
             session.active = false; cancelRestart(); release();
             transitionGate.cancel();
             session = Session{};
@@ -362,12 +392,37 @@ class $modify(AIPlayLayer, PlayLayer) {
         PlayLayer::onQuit();
     }
     void onExit() {
+        Ref<PlayLayer> keepAlive;
         if (session.owner == this) {
+            keepAlive = this;
             runtimeCrash.disarm();
-            if (session.active || session.restoreTestMode) gdai::retireAttemptCircles(this);
+            if (session.active || session.restoreTestMode) {
+                gdai::retirePlayerActions(this);
+                gdai::retireAttemptCircles(this);
+            }
             transitionGate.cancel(); session = Session{};
         }
         PlayLayer::onExit();
+    }
+};
+
+class $modify(AIPlayerEffects, PlayerObject) {
+    void spawnCircle() {
+        bool assisted = session.owner && session.ownerLifetime.data() == session.owner &&
+            (session.active || session.restoreTestMode) &&
+            (this == session.owner->m_player1 || this == session.owner->m_player2);
+        if (assisted && !gdai::playerOwnerMatches(
+                static_cast<GJBaseGameLayer*>(session.owner),
+                static_cast<GJBaseGameLayer*>(PlayLayer::get()), m_gameLayer)) {
+            log::warn("Cancelled late AI player circle: player={}, owner={}, player layer={}, current={}",
+                fmt::ptr(this), fmt::ptr(session.owner), fmt::ptr(m_gameLayer), fmt::ptr(PlayLayer::get()));
+            if (session.active) {
+                if (PlayLayer::get() != session.owner) session.owner->unscheduleUpdate();
+                stop("GD-AI: late effect lost its level; agent stopped");
+            }
+            return;
+        }
+        PlayerObject::spawnCircle();
     }
 };
 
@@ -412,7 +467,9 @@ class $modify(AIPauseLayer, PauseLayer) {
         runtimeCrash.disarm();
         transitionGate.cancel();
         session = Session{};
-        session.owner = play; session.training = training;
+        session.owner = play;
+        session.ownerLifetime = play;
+        session.training = training;
         session.originalTestMode = originalTestMode;
         session.restoreTestMode = true;
         session.fingerprint = gdai::levelFingerprint(play->m_level->m_levelString);
@@ -448,6 +505,7 @@ class $modify(AIPauseLayer, PauseLayer) {
             FLAlertLayer::create("GD-AI", "Could not load the model or settings. Check the Geode log. Existing models were kept.", "OK")->show();
             return;
         }
+        session.schedulerAudit.observeOwner(play);
         if (!runtimeCrash.arm(&session.schedulerAudit, std::filesystem::path(Mod::get()->getSaveDir().string()) / "diagnostics"))
             log::warn("Runtime crash diagnostic file could not be opened");
         session.active = true;

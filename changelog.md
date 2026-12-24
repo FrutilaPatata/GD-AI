@@ -1,3 +1,12 @@
+# v0.1.6
+
+- Retain the AI-controlled PlayLayer for the session and keep it alive through exit callbacks.
+- Cancel pending player/child actions before assisted reset or exit while preserving scheduled updates and unrelated level-object actions.
+- Reject delayed player circle effects when their owner no longer matches the active level; stop the agent if its context is lost instead of assigning a global pointer.
+- Add owner/reference/parent diagnostics and capture the reported PlayerObject::spawnCircle failure address.
+- Add action-tree lifetime and owner-mismatch regression tests.
+- Keep these changes confined to GD-AI. GD-Bot is restored separately to its working baseline.
+
 # v0.1.5
 
 - Block Start on an already-dead player until the native retry finishes.

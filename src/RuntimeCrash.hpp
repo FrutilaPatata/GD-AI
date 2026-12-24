@@ -10,7 +10,7 @@ class RuntimeCrash {
     void* m_handler = nullptr;
     HANDLE m_file = INVALID_HANDLE_VALUE;
     SchedulerAudit* m_audit = nullptr;
-    uintptr_t m_dispatch = 0;
+    uintptr_t m_dispatch = 0, m_playerSpawn = 0;
     bool m_written = false;
     std::filesystem::path m_path;
     static LONG WINAPI onException(EXCEPTION_POINTERS* exception) {
@@ -19,7 +19,7 @@ class RuntimeCrash {
         if (!self || !exception || !exception->ExceptionRecord || !exception->ContextRecord ||
             exception->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
         auto pc = uintptr_t(exception->ContextRecord->Rip);
-        if (pc != self->m_dispatch && pc != 0 && pc != UINTPTR_MAX) return EXCEPTION_CONTINUE_SEARCH;
+        if (pc != self->m_dispatch && pc != self->m_playerSpawn && pc != 0 && pc != UINTPTR_MAX) return EXCEPTION_CONTINUE_SEARCH;
         if (s_writing.test_and_set()) return EXCEPTION_CONTINUE_SEARCH;
         self->m_written = true;
         self->m_audit->writeFailure(self->m_file, *exception->ContextRecord);
@@ -44,6 +44,7 @@ public:
         if (m_file == INVALID_HANDLE_VALUE) return false;
         m_audit = audit;
         m_dispatch = reinterpret_cast<uintptr_t>(GetModuleHandleW(L"libcocos2d.dll")) + 0xc650a;
+        m_playerSpawn = reinterpret_cast<uintptr_t>(GetModuleHandleW(L"GeometryDash.exe")) + 0x4f59cc;
         s_mainThread.store(GetCurrentThreadId(), std::memory_order_relaxed);
         m_handler = AddVectoredExceptionHandler(1, onException);
         if (!m_handler) { disarm(); return false; }

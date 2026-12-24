@@ -1,6 +1,8 @@
 #include "DeferredGate.hpp"
 #include "CircleLifecycle.hpp"
 #include "NativeRetry.hpp"
+#include "PlayerLifecycle.hpp"
+#include <memory>
 #include "Agent.hpp"
 #include "Sensors.hpp"
 #include "Pacing.hpp"
@@ -181,7 +183,45 @@ void checkNativeRetry() {
     check(retry.beginDeath() && retry.takeResult() && !retry.tick(0.1), "new run inherited the old timeout");
 }
 
+void checkPlayerLifecycle() {
+    int expectedLevel = 1, replacementLevel = 2;
+    check(gdai::playerOwnerMatches(&expectedLevel, &expectedLevel, &expectedLevel), "valid player effect owner rejected");
+    check(!gdai::playerOwnerMatches(&expectedLevel, nullptr, &expectedLevel), "effect accepted a null active controller");
+    check(!gdai::playerOwnerMatches(&expectedLevel, &replacementLevel, &expectedLevel), "old effect crossed into a replacement level");
+    check(!gdai::playerOwnerMatches(nullptr, nullptr, nullptr), "null owners passed equality checks");
+    check(!gdai::playerOwnerMatches(&expectedLevel, &expectedLevel, &replacementLevel), "wrong player owner accepted");
+
+    struct Node {
+        int* stops;
+        bool actions = true, scheduled = true, dropChildren = false;
+        std::vector<std::shared_ptr<Node>> children;
+        explicit Node(int* count) : stops(count) {}
+        void stopAllActions() {
+            ++*stops; actions = false;
+            if (dropChildren) children.clear();
+        }
+    };
+    struct Handle { std::shared_ptr<Node> node; Node* data() const { return node.get(); } };
+    int rootStops = 0, childStops = 0, unrelatedStops = 0;
+    auto player = std::make_shared<Node>(&rootStops);
+    player->dropChildren = true;
+    player->children.push_back(std::make_shared<Node>(&childStops));
+    std::weak_ptr<Node> child = player->children.front();
+    auto unrelated = std::make_shared<Node>(&unrelatedStops);
+    auto snapshot = [](Node* node) {
+        std::vector<Handle> result;
+        for (auto const& child : node->children) result.push_back({child});
+        return result;
+    };
+    check(gdai::cancelActionTree(player.get(), snapshot) == 2, "player child was lost during action cleanup");
+    check(rootStops == 1 && childStops == 1, "queued player/child effects did not both get cancelled");
+    check(child.expired(), "snapshot retained the detached child after cleanup ended");
+    check(player->scheduled && unrelated->scheduled && unrelated->actions && unrelatedStops == 0,
+        "action cleanup changed native updates or unrelated level nodes");
+    check(gdai::cancelActionTree(static_cast<Node*>(nullptr), snapshot) == 0, "null player cleanup failed");
+}
+
 int main() {
-    try { checkNativeRetry(); checkCircleLifecycle(); checkDeferredTransitions(); models(); learning(); sensors(); pacing(); std::cout << "All GD-AI core tests passed\n"; }
+    try { checkPlayerLifecycle(); checkNativeRetry(); checkCircleLifecycle(); checkDeferredTransitions(); models(); learning(); sensors(); pacing(); std::cout << "All GD-AI core tests passed\n"; }
     catch (std::exception const& error) { std::cerr << error.what() << '\n'; return 1; }
 }
