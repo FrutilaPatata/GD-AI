@@ -1,3 +1,12 @@
+# v0.1.5
+
+- Let the engine own retries after death instead of cancelling its selector and forcing a second reset.
+- Process each death result once, preserve native death effects/timing, and resume bot inputs on the real reset callback.
+- Keep queued resets for initial Start, actual completion and explicit tick limits.
+- Preserve native retry callbacks across pause/resume and stop if no retry arrives within five unpaused seconds.
+- Add read-only crash-context files only while a bot is active, recording the failing scheduler target's last observed RTTI class/module. No code patches, breakpoints, exception swallowing or automatic recovery.
+- Add death/scoring/native-reset/timeout lifecycle regression tests.
+
 # v0.1.4
 
 - Retire tracked circle effects before automated resets and assisted level exit.

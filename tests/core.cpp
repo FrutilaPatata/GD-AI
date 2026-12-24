@@ -1,5 +1,6 @@
 #include "DeferredGate.hpp"
 #include "CircleLifecycle.hpp"
+#include "NativeRetry.hpp"
 #include "Agent.hpp"
 #include "Sensors.hpp"
 #include "Pacing.hpp"
@@ -161,7 +162,26 @@ void checkCircleLifecycle() {
     check(level.callbacks == 1, "retired circle still invoked its former owner");
 }
 
+void checkNativeRetry() {
+    gdai::NativeRetry retry;
+    check(!retry.waiting() && !retry.takeResult(), "playing state produced a death result");
+    check(retry.beginDeath() && retry.waiting(), "death did not enter native waiting state");
+    check(!retry.beginDeath(), "duplicate player death created a second retry");
+    check(!retry.tick(0.2), "normal death animation timed out early");
+    check(retry.takeResult() && !retry.takeResult(), "death result was not consumed exactly once");
+    check(retry.waiting(), "scoring forced an early reset before the native callback");
+    retry.reset(); // The real native reset callback starts the next attempt.
+    check(!retry.waiting() && !retry.takeResult(), "native reset retained stale death state");
+    check(!retry.tick(10), "ordinary play triggered a retry timeout");
+    check(retry.beginDeath() && retry.takeResult(), "next attempt lost its own death result");
+    check(!retry.tick(4.9), "native retry timeout occurred too early");
+    check(!retry.tick(-1) && !retry.tick(std::numeric_limits<double>::quiet_NaN()), "invalid deltas changed native wait");
+    check(retry.tick(0.2), "missing native retry did not time out");
+    retry.reset(); // Stop/new Start cancels the pending result as well.
+    check(retry.beginDeath() && retry.takeResult() && !retry.tick(0.1), "new run inherited the old timeout");
+}
+
 int main() {
-    try { checkCircleLifecycle(); checkDeferredTransitions(); models(); learning(); sensors(); pacing(); std::cout << "All GD-AI core tests passed\n"; }
+    try { checkNativeRetry(); checkCircleLifecycle(); checkDeferredTransitions(); models(); learning(); sensors(); pacing(); std::cout << "All GD-AI core tests passed\n"; }
     catch (std::exception const& error) { std::cerr << error.what() << '\n'; return 1; }
 }

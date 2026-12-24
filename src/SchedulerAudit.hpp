@@ -7,6 +7,7 @@
 #include <Windows.h>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -20,9 +21,11 @@ class SchedulerAudit {
         bool paused, deleted;
     };
     static_assert(offsetof(Entry, target) == 16 && offsetof(Entry, paused) == 28 && offsetof(Entry, deleted) == 29);
-    struct Target { uintptr_t vtable = 0, update = 0; std::string module; };
+    struct Target { uintptr_t vtable = 0, update = 0; std::string module, type; };
     std::unordered_map<uintptr_t, Target> m_previous;
     unsigned m_snapshots = 0;
+    bool m_inspecting = false;
+    char const* m_stage = "armed";
     template<class T> static bool read(uintptr_t address, T& value) {
         SIZE_T bytes = 0;
         return address && ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<void const*>(address),
@@ -43,11 +46,53 @@ class SchedulerAudit {
         path[MAX_PATH - 1] = 0;
         return std::string(path) + "+" + std::to_string(address - reinterpret_cast<uintptr_t>(handle));
     }
+    static std::string typeName(uintptr_t vtable) {
+        uintptr_t locator = 0;
+        uint32_t fields[6]{};
+        if (vtable < 8 || !read(vtable - 8, locator) || !read(locator, fields) || fields[0] != 1) return "unknown";
+        char name[160]{};
+        if (!read(locator - fields[5] + fields[3] + 16, name)) return "unknown";
+        name[159] = 0;
+        return name;
+    }
 public:
+    void stage(char const* value) { m_stage = value; }
+    void writeFailure(HANDLE file, CONTEXT const& context) const noexcept {
+        char buffer[4096]{};
+        uintptr_t vtable = 0, update = 0;
+        read(uintptr_t(context.Rcx), vtable);
+        read(vtable + 4 * sizeof(void*), update);
+        char const* type = "not observed";
+        char const* owner = "not observed";
+        uintptr_t oldVtable = 0, oldUpdate = 0;
+        if (!m_inspecting) {
+            auto known = m_previous.find(uintptr_t(context.Rcx));
+            if (known != m_previous.end()) {
+                type = known->second.type.c_str(); owner = known->second.module.c_str();
+                oldVtable = known->second.vtable; oldUpdate = known->second.update;
+            }
+        }
+        int count = std::snprintf(buffer, sizeof(buffer),
+            "gdai runtime crash diagnostics (read-only)\r\nStage: %s\r\n"
+            "RIP: 0x%llx\r\nRCX target: 0x%llx\r\nRAX: 0x%llx\r\nRBX: 0x%llx\r\n"
+            "Current vtable: 0x%llx\r\nCurrent update: 0x%llx\r\n"
+            "Last observed class: %s\r\nLast observed module: %s\r\n"
+            "Last vtable: 0x%llx\r\nLast update: 0x%llx\r\n",
+            m_stage, (unsigned long long)context.Rip, (unsigned long long)context.Rcx,
+            (unsigned long long)context.Rax, (unsigned long long)context.Rbx,
+            (unsigned long long)vtable, (unsigned long long)update, type, owner,
+            (unsigned long long)oldVtable, (unsigned long long)oldUpdate);
+        if (count > 0) {
+            DWORD written = 0;
+            WriteFile(file, buffer, DWORD(std::min(size_t(count), sizeof(buffer) - 1)), &written, nullptr);
+        }
+    }
     void inspect(char const* stage) {
         // Two snapshots per reset, for the first three resets only.
-        if (m_snapshots >= 6) return;
+        m_stage = stage;
+        if (m_snapshots >= 16) return;
         ++m_snapshots;
+        m_inspecting = true;
         auto scheduler = cocos2d::CCScheduler::get();
         std::unordered_map<uintptr_t, Target> current;
         unsigned invalid = 0;
@@ -63,6 +108,7 @@ public:
                 Target target;
                 bool readable = read(entry.target, target.vtable) && read(target.vtable + 4 * sizeof(void*), target.update);
                 target.module = module(target.vtable);
+                target.type = typeName(target.vtable);
                 current[entry.target] = target;
                 if (!entry.paused && !entry.deleted && (!readable || !executable(target.update))) {
                     ++invalid;
@@ -75,7 +121,9 @@ public:
             }
         }
         geode::log::info("Scheduler audit {}: {} targets, {} invalid", stage, current.size(), invalid);
-        m_previous = std::move(current);
+        for (auto& [address, target] : current)
+            if (executable(target.update) || !m_previous.contains(address)) m_previous[address] = std::move(target);
+        m_inspecting = false;
     }
 };
 }

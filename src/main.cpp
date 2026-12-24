@@ -9,6 +9,8 @@
 #include "DeferredGate.hpp"
 #include "SchedulerAudit.hpp"
 #include "AttemptEffects.hpp"
+#include "NativeRetry.hpp"
+#include "RuntimeCrash.hpp"
 #include "Agent.hpp"
 #include "Sensors.hpp"
 #include "Pacing.hpp"
@@ -22,6 +24,7 @@ namespace {
 struct Session {
     PlayLayer* owner = nullptr;
     bool initialReset = true;
+    gdai::NativeRetry nativeRetry;
     gdai::SchedulerAudit schedulerAudit;
     std::unique_ptr<gdai::Evolution> evolution;
     gdai::Brain playback;
@@ -37,6 +40,7 @@ struct Session {
     bool originalTestMode = false, restoreTestMode = false;
 } session;
 gdai::DeferredGate transitionGate;
+gdai::RuntimeCrash runtimeCrash;
 
 bool ours(GJBaseGameLayer* layer) { return session.owner && layer == static_cast<GJBaseGameLayer*>(session.owner); }
 bool paused() { return session.owner && (session.owner->m_isPaused || session.pacing.paused()); }
@@ -54,11 +58,14 @@ void release() {
     session.held = false;
 }
 void stop(std::string const& message) {
+    runtimeCrash.disarm();
+    bool nativeDeath = session.nativeRetry.waiting();
+    session.nativeRetry.reset();
     transitionGate.cancel();
     session.active = false;
     session.pending = false;
     session.awaitingReset = false;
-    cancelRestart();
+    if (!nativeDeath) cancelRestart();
     release();
     if (session.status) { session.status->removeFromParent(); session.status = nullptr; }
     log::info("GD-AI: {}", message);
@@ -150,8 +157,11 @@ void saveChampion() {
 void finishEpisode() {
     if (!session.active || !session.pending) return;
     auto completed = session.completed;
+    bool nativeDeath = session.nativeRetry.waiting();
+    if (nativeDeath) session.schedulerAudit.inspect("death bookkeeping, no manual reset");
     session.pending = false;
-    cancelRestart();
+    if (nativeDeath && !session.nativeRetry.takeResult()) return;
+    if (!nativeDeath) cancelRestart();
     release();
     if (!session.training) {
         stop(completed ? "GD-AI: best model reached the finish!" : "GD-AI: best model attempt ended");
@@ -171,12 +181,16 @@ void finishEpisode() {
     if (session.maxAttempts && evolution.attempts() >= session.maxAttempts) {
         stop("GD-AI: training attempt limit reached"); return;
     }
+    if (nativeDeath) {
+        session.pacing.setSpeed(session.pacing.speed());
+        return; // The existing native death animation owns the next reset.
+    }
     restartNow();
 }
 
 void queueTransition() {
     if (!session.owner || !session.active || (!session.pending && !session.awaitingReset)) return;
-    cancelRestart();
+    if (!session.nativeRetry.waiting()) cancelRestart();
     auto ticket = transitionGate.request();
     if (!ticket) return;
     Ref<PlayLayer> owner = session.owner;
@@ -219,7 +233,7 @@ class $modify(AICommands, GJBaseGameLayer) {
         GJBaseGameLayer::handleButton(down, button, player1);
     }
     void processCommands(float dt, bool halfTick, bool lastTick) {
-        if (ours(this) && session.active && !session.resetting && !session.pending && !session.awaitingReset && !paused()) {
+        if (ours(this) && session.active && !session.resetting && !session.pending && !session.awaitingReset && !session.nativeRetry.waiting() && !paused()) {
             if (halfTick || !std::isfinite(dt) || std::abs(dt - 1.f / 240.f) > 0.00001f) {
                 stop("GD-AI: requires native 240 TPS without half ticks");
             } else if (session.maxTicks && session.tick >= session.maxTicks) {
@@ -247,6 +261,14 @@ class $modify(AICommands, GJBaseGameLayer) {
     void update(float dt) {
         if (!ours(this) || !session.active || session.resetting) { GJBaseGameLayer::update(dt); return; }
         if (paused()) return;
+        if (session.nativeRetry.waiting()) {
+            session.schedulerAudit.stage("waiting for native death reset");
+            if (session.pending) queueTransition();
+            GJBaseGameLayer::update(dt); // Vanilla timing while death effects finish.
+            if (ours(this) && session.active && session.nativeRetry.tick(dt))
+                stop("GD-AI: native retry did not arrive; restart the level manually");
+            return;
+        }
         if (session.pending || session.awaitingReset) { queueTransition(); return; }
         if (!session.pacing.beginFrame(dt)) return;
         auto stepDt = std::min(dt, 1.f / 30.f);
@@ -267,7 +289,10 @@ class $modify(AICommands, GJBaseGameLayer) {
 class $modify(AIPlayLayer, PlayLayer) {
     void pauseGame(bool unfocused) {
         bool active = session.owner == this && session.active;
-        if (active) { session.pacing.pause(); cancelRestart(); }
+        if (active) {
+            session.pacing.pause();
+            if (!session.nativeRetry.waiting()) cancelRestart();
+        }
         PlayLayer::pauseGame(unfocused);
         if (active && !m_isPaused && session.active) session.pacing.resume();
     }
@@ -278,9 +303,14 @@ class $modify(AIPlayLayer, PlayLayer) {
     }
     void resetLevel() {
         bool own = session.owner == this;
+        bool nativeDeath = own && session.nativeRetry.waiting();
+        if (own && session.active && nativeDeath && session.pending) finishEpisode();
+        if (own && session.active && nativeDeath) session.schedulerAudit.inspect("before native death reset");
         bool previousResetting = session.resetting;
         if (own) {
             transitionGate.cancel();
+            session.nativeRetry.reset();
+            session.pacing.setSpeed(session.pacing.speed());
             session.awaitingReset = false;
             release();
             session.resetting = true;
@@ -288,12 +318,13 @@ class $modify(AIPlayLayer, PlayLayer) {
             session.tick = 0; session.progress = 0;
             if (session.active) m_randomSeed = m_replayRandSeed = m_recordSeed = 0;
         }
-        if (own && (session.active || session.restoreTestMode)) {
+        if (own && !nativeDeath && (session.active || session.restoreTestMode)) {
             auto count = gdai::retireAttemptCircles(this);
             if (count && session.evolution && session.evolution->attempts() < 3)
                 log::info("Retired {} circle effects before reset (actions, timers and delegates cleared)", count);
         }
         PlayLayer::resetLevel();
+        if (own && session.active && nativeDeath) session.schedulerAudit.inspect("after native death reset");
         if (own) {
             session.resetting = previousResetting;
             if (session.active) { m_isTestMode = true; m_randomSeed = m_replayRandSeed = m_recordSeed = 0; }
@@ -303,13 +334,13 @@ class $modify(AIPlayLayer, PlayLayer) {
     void destroyPlayer(PlayerObject* player, GameObject* object) {
         PlayLayer::destroyPlayer(player, object);
         if (session.owner == this && session.active && !session.resetting && player->m_isDead && !session.pending) {
-            session.pending = true;
-            cancelRestart();
+            if (session.nativeRetry.beginDeath()) session.pending = true;
+            // Preserve the game's death action and its normal reset callback.
         }
     }
     void playEndAnimationToPos(CCPoint position) {
         if (session.owner == this && session.active) {
-            if (!session.resetting && !session.pending && !paused()) {
+            if (!session.resetting && !session.pending && !session.nativeRetry.waiting() && !paused()) {
                 session.completed = true; session.pending = true;
             }
             return;
@@ -322,6 +353,7 @@ class $modify(AIPlayLayer, PlayLayer) {
     }
     void onQuit() {
         if (session.owner == this) {
+            runtimeCrash.disarm();
             if (session.active || session.restoreTestMode) gdai::retireAttemptCircles(this);
             session.active = false; cancelRestart(); release();
             transitionGate.cancel();
@@ -331,6 +363,7 @@ class $modify(AIPlayLayer, PlayLayer) {
     }
     void onExit() {
         if (session.owner == this) {
+            runtimeCrash.disarm();
             if (session.active || session.restoreTestMode) gdai::retireAttemptCircles(this);
             transitionGate.cancel(); session = Session{};
         }
@@ -372,6 +405,7 @@ class $modify(AIPauseLayer, PauseLayer) {
             return;
         }
         bool originalTestMode = session.owner == play && session.restoreTestMode ? session.originalTestMode : play->m_isTestMode;
+        runtimeCrash.disarm();
         transitionGate.cancel();
         session = Session{};
         session.owner = play; session.training = training;
@@ -410,6 +444,8 @@ class $modify(AIPauseLayer, PauseLayer) {
             FLAlertLayer::create("GD-AI", "Could not load the model or settings. Check the Geode log. Existing models were kept.", "OK")->show();
             return;
         }
+        if (!runtimeCrash.arm(&session.schedulerAudit, std::filesystem::path(Mod::get()->getSaveDir().string()) / "diagnostics"))
+            log::warn("Runtime crash diagnostic file could not be opened");
         session.active = true;
         session.awaitingReset = true;
         play->m_isTestMode = true;

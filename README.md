@@ -55,4 +55,10 @@ Automatic retries yield to the next frame. Resets and attempt transitions are qu
 
 The initial Start uses a full restart. Subsequent retries use the native normal-mode `resetLevel` route instead of repeatedly clearing full-restart/checkpoint state. The first three resets record read-only scheduler diagnostics in the Geode log, including any active target with an invalid update callback. These diagnostics do not remove callbacks or disable other mods.
 
-Before an assisted reset, tracked circle effects have their actions and scheduled callbacks cancelled and their owner/follow pointers cleared. They are then detached and removed from the level's circle registry while retained by a temporary snapshot. This prevents delayed death/transition-circle cleanup from reaching a registry that has already been reset. Circles delegated to another owner are left alone.
+Before a forced assisted reset, tracked circle effects have their actions and scheduled callbacks cancelled and their owner/follow pointers cleared. They are then detached and removed from the level's circle registry while retained by a temporary snapshot. This prevents delayed death/transition-circle cleanup from reaching a registry that has already been reset. Circles delegated to another owner are left alone.
+
+### Native death retries and crash context
+
+After death, the bot records the attempt result and lets the existing native death animation issue the next reset. It does not cancel that callback or force an additional reset. Inputs remain suspended until the native reset arrives, and death-effect time runs at the normal engine rate even during accelerated search. If the callback does not arrive within five unpaused seconds, the bot stops with a message instead of forcing another reset. Initial Start, completion and explicit tick limits still use queued resets.
+
+While a bot is active, a small Windows exception observer can save `diagnostics/runtime-crash-PID-TIME.txt` in the mod's save directory for the known invalid scheduler-dispatch failure. It records register addresses and the last observed target class/module without patching code, adding breakpoints, changing registers or suppressing the normal crash handler. It is removed on Stop, quit and level exit. These diagnostics do not monitor ordinary play.
