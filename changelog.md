@@ -1,5 +1,6 @@
 # v0.1.5
 
+- Block Start on an already-dead player until the native retry finishes.
 - Let the engine own retries after death instead of cancelling its selector and forcing a second reset.
 - Process each death result once, preserve native death effects/timing, and resume bot inputs on the real reset callback.
 - Keep queued resets for initial Start, actual completion and explicit tick limits.

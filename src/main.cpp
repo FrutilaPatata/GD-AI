@@ -399,6 +399,10 @@ class $modify(AIPauseLayer, PauseLayer) {
         if (session.active) return;
         auto play = PlayLayer::get();
         if (!play || !play->m_level) return;
+        if (play->m_player1 && play->m_player1->m_isDead) {
+            FLAlertLayer::create("GD-AI", "Resume and let the current death animation finish, then pause and start the agent. This avoids a competing reset.", "OK")->show();
+            return;
+        }
         if (play->m_isPlatformer || play->m_isPracticeMode || play->m_startPosObject ||
             (play->m_levelSettings && play->m_levelSettings->m_twoPlayerMode)) {
             FLAlertLayer::create("GD-AI", "Use a classic level in normal mode without a Start Pos or independent two-player controls.", "OK")->show();
