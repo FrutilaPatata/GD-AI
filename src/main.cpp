@@ -416,7 +416,7 @@ class $modify(AIPlayerEffects, PlayerObject) {
                 static_cast<GJBaseGameLayer*>(PlayLayer::get()), m_gameLayer)) {
             log::warn("Cancelled late AI player circle: player={}, owner={}, player layer={}, current={}",
                 fmt::ptr(this), fmt::ptr(session.owner), fmt::ptr(m_gameLayer), fmt::ptr(PlayLayer::get()));
-            if (session.active) {
+            if (session.active && !session.resetting) {
                 if (PlayLayer::get() != session.owner) session.owner->unscheduleUpdate();
                 stop("GD-AI: late effect lost its level; agent stopped");
             }
